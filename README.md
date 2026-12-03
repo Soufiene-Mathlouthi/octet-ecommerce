@@ -1,9 +1,9 @@
 # Octet : plateforme e-commerce fullstack (React, Node.js, MongoDB, Stripe)
 
-Boutique en ligne de produits informatiques (ordinateurs, tablettes, fournitures) : catalogue, panier, paiement par carte avec Stripe Elements (mode test) et confirmation de commande.
+Boutique en ligne de produits informatiques (ordinateurs, tablettes, fournitures) : catalogue, panier, paiement par carte sur la page Stripe Checkout (mode test) et confirmation de commande.
 
-- **Backend** : Node.js / Express 5, Mongoose (MongoDB Atlas), Stripe (PaymentIntents + webhook), JWT
-- **Frontend** : React 18 + TypeScript, React Router, Axios, React Context, Stripe Elements
+- **Backend** : Node.js / Express 5, Mongoose (MongoDB Atlas), Stripe (Checkout + webhook), JWT
+- **Frontend** : React 18 + TypeScript, React Router, Axios, React Context, Stripe Checkout
 - **Qualité** : Jest + Supertest (backend), Jest + Testing Library (frontend)
 - **DevOps** : scripts npm, Docker, docker-compose, GitHub Actions, Render + Vercel
 
@@ -44,7 +44,7 @@ Prérequis : Node.js 20+ et npm. Les fichiers `.env` sont déjà fournis (clés 
 │   │   ├── controllers/         Logique métier (produits, panier, commandes, auth)
 │   │   ├── routes/              Déclaration des routes REST
 │   │   ├── middleware/auth.js   Vérification du JWT
-│   │   ├── services/stripe.service.js  PaymentIntent + vérification de signature webhook
+│   │   ├── services/stripe.service.js  Session Checkout + vérification de signature webhook
 │   │   └── scripts/             seed (catalogue), demo (MongoDB en mémoire)
 │   └── tests/                   Jest + Supertest + mongodb-memory-server
 ├── frontend/                    React + TypeScript (Create React App)
@@ -52,7 +52,7 @@ Prérequis : Node.js 20+ et npm. Les fichiers `.env` sont déjà fournis (clés 
 │   └── src/
 │       ├── api/products.ts      Services Axios (+ intercepteur JWT)
 │       ├── context/CartContext.tsx  État global du panier et de l'utilisateur
-│       ├── components/          ProductList, Cart, Checkout, CheckoutForm (Stripe Elements)
+│       ├── components/          ProductList, Cart, Checkout
 │       ├── pages/               Login, Confirmation, Orders (suivi des commandes)
 │       ├── index.css            Système de design (tokens, composants)
 │       └── __tests__/           Tests de composants et d'appels API
@@ -72,10 +72,10 @@ React (Vercel)                       API Express (Render)                 Stripe
 Catalogue    GET  /api/products  ──▶ liste des produits ───────────────────────────────▶ products
 Panier       POST/PUT/DELETE /api/cart ─▶ contrôle du stock, panier lié à l'utilisateur ▶ carts (TTL 24 h)
 Commande     POST /api/orders/checkout ─▶ total recalculé depuis le panier
-                                     ──▶ PaymentIntent ──────────────────▶ client_secret
+                                     ──▶ session Checkout ───────────────▶ url
                                      ──▶ commande "pending" ─────────────────────────────▶ orders
-Paiement     stripe.confirmCardPayment(client_secret)  ─────────────────▶ débit test
-Webhook                              ◀── payment_intent.succeeded ───────
+Paiement     redirection vers la page Stripe (carte, adresse)  ─────────▶ débit test
+Webhook                              ◀── checkout.session.completed ─────
                                      ──▶ commande "paid", stock décrémenté, panier vidé ▶ orders/products
 Confirmation GET /api/orders/:id (interrogé jusqu'à ce que le statut change)
 ```
@@ -91,8 +91,8 @@ Confirmation GET /api/orders/:id (interrogé jusqu'à ce que le statut change)
 | POST | `/api/cart` `{ productId, quantity }` | JWT | Ajouter un article (quantités cumulées, stock vérifié) |
 | PUT | `/api/cart/:productId` `{ quantity }` | JWT | Modifier la quantité (0 retire l'article) |
 | DELETE | `/api/cart/:productId` | JWT | Supprimer un article |
-| POST | `/api/orders/checkout` | JWT | Crée le PaymentIntent et la commande `pending` |
-| POST | `/api/orders/webhook` | Signature Stripe | `payment_intent.succeeded` → `paid` ; `payment_failed` → `failed` |
+| POST | `/api/orders/checkout` | JWT | Crée la session Stripe Checkout et la commande `pending`, renvoie l'`url` de paiement |
+| POST | `/api/orders/webhook` | Signature Stripe | `checkout.session.completed` → `paid` ; `checkout.session.expired` → `failed` |
 | GET | `/api/orders` · `/api/orders/:id` | JWT | Suivi des commandes de l'utilisateur |
 
 ### Modèle de données (Mongoose)
@@ -101,7 +101,7 @@ Confirmation GET /api/orders/:id (interrogé jusqu'à ce que le statut change)
 |---|---|---|
 | **Product** | name, description, price, category, stock, imageUrl | prix ≥ 0, stock ≥ 0, catégorie ∈ {PC, Tablette, Fourniture} |
 | **Cart** | user → User, items [{ product → Product, quantity }], expiresAt | 1 panier par utilisateur, quantité entière ≥ 1, index TTL : expire 24 h après la dernière modification |
-| **Order** | user → User, items [{ product, name, quantity, priceAtPurchase }], totalAmount, stripePaymentIntentId, status | au moins un article ; statut ∈ {pending, paid, failed, shipped, delivered} |
+| **Order** | user → User, items [{ product, name, quantity, priceAtPurchase }], totalAmount, stripeSessionId, stripePaymentIntentId, shippingAddress, status | au moins un article ; statut ∈ {pending, paid, failed, shipped, delivered} |
 | **User** | name, email, password | email unique, mot de passe haché (bcrypt) |
 
 `priceAtPurchase` et `name` sont copiés dans la commande : un changement de prix ou la suppression d'un produit ne modifie pas l'historique.
@@ -113,7 +113,7 @@ Confirmation GET /api/orders/:id (interrogé jusqu'à ce que le statut change)
 | Choix | Raison |
 |---|---|
 | **Panier persisté en base et lié à l'utilisateur (JWT)** | Le panier suit l'utilisateur d'un appareil à l'autre et le serveur dispose d'une source fiable pour calculer le montant. L'authentification JWT (bonus du module 11) est donc intégrée au parcours principal. |
-| **Total calculé côté serveur** | Le client n'envoie ni prix ni total au checkout : le montant du PaymentIntent est calculé à partir du panier en base, ce qui empêche toute manipulation du prix. |
+| **Total calculé côté serveur** | Le client n'envoie ni prix ni total au checkout : le montant de la session Stripe est calculé à partir du panier en base, ce qui empêche toute manipulation du prix. |
 | **Webhook = seule source de vérité du paiement** | La redirection du navigateur n'est pas une preuve de paiement. Seul le webhook (signature vérifiée sur le corps brut) passe une commande à `paid`. Le filtre `status: 'pending'` rend le webhook idempotent : un événement rejoué ne décrémente pas le stock deux fois. |
 | **Express 5** | Les erreurs des handlers `async` sont transmises automatiquement au middleware d'erreurs : pas de `try/catch` répété dans chaque contrôleur. |
 | **Client Stripe instancié à la demande** | L'application et les tests démarrent sans clé Stripe ; une clé manquante produit une erreur explicite au premier paiement. |
@@ -150,7 +150,6 @@ cp frontend/.env.example frontend/.env
 | | `JWT_SECRET` | Chaîne aléatoire longue |
 | | `FRONTEND_URL` | Origine(s) autorisée(s) par CORS, séparées par des virgules |
 | frontend/.env | `REACT_APP_API_URL` | URL de l'API, ex. `http://localhost:5000/api` |
-| | `REACT_APP_STRIPE_PUBLIC_KEY` | `pk_test_…` |
 
 ### Données de démonstration
 
@@ -171,7 +170,7 @@ npm run demo                 # idem, avec une base MongoDB en mémoire déjà re
 stripe login
 stripe listen --forward-to localhost:5000/api/orders/webhook
 # copier le whsec_… affiché dans STRIPE_WEBHOOK_SECRET puis redémarrer l'API
-stripe trigger payment_intent.succeeded   # (facultatif) événement de test
+stripe trigger checkout.session.completed   # (facultatif) événement de test
 ```
 
 Carte de test : `4242 4242 4242 4242`, date d'expiration future, CVC quelconque. Paiement refusé : `4000 0000 0000 0002`.
@@ -179,7 +178,7 @@ Carte de test : `4242 4242 4242 4242`, date d'expiration future, CVC quelconque.
 **Avec Docker** :
 
 ```bash
-REACT_APP_STRIPE_PUBLIC_KEY=pk_test_... docker compose up --build
+docker compose up --build
 # MongoDB :27017, API :5000, frontend :3000 (puis : docker compose exec backend node src/scripts/seed.js)
 ```
 
@@ -196,7 +195,7 @@ npm test --prefix frontend   # Testing Library : ProductList, Cart, appels API
 | `backend/tests/products.test.js` | Liste, filtre par catégorie, 404 / 400, validation du modèle |
 | `backend/tests/cart.test.js` | Auth requise, ajout et cumul, contrôle du stock, quantités invalides, PUT/DELETE |
 | `backend/tests/orders.test.js` | Checkout (total serveur, panier vide, stock, échec Stripe), webhook (signature, paid, idempotence, failed), isolation des commandes par utilisateur |
-| `backend/tests/stripe.service.test.js` | Conversion en centimes, paramètres du PaymentIntent, montant minimum, vérification de signature |
+| `backend/tests/stripe.service.test.js` | Conversion en centimes, paramètres de la session Checkout, vérification de signature |
 | `frontend/src/__tests__/ProductList.test.tsx` | Chargement, erreur API, rupture de stock, ajout au panier, erreur serveur, visiteur, filtres |
 | `frontend/src/__tests__/Cart.test.tsx` | État vide, total, boutons +/−, limite de stock, suppression, erreur API |
 | `frontend/src/__tests__/api.test.ts` | URLs et méthodes, en-tête JWT, checkout sans montant, extraction des messages d'erreur |
@@ -225,12 +224,12 @@ Secrets GitHub à créer (Settings > Secrets and variables > Actions) : `RENDER_
 ### Webhook Stripe en production
 
 Dashboard Stripe (mode test) > Développeurs > Webhooks > **Ajouter un endpoint** :
-`https://<service>.onrender.com/api/orders/webhook`, événements `payment_intent.succeeded` et `payment_intent.payment_failed`. Copier le secret de signature dans `STRIPE_WEBHOOK_SECRET` sur Render.
+`https://<service>.onrender.com/api/orders/webhook`, événements `checkout.session.completed` et `checkout.session.expired`. Copier le secret de signature dans `STRIPE_WEBHOOK_SECRET` sur Render.
 
 ### Frontend sur Vercel
 
 1. Vercel > **Add New Project** et importer le dépôt, **Root Directory** : `frontend` (preset Create React App).
-2. Variables : `REACT_APP_API_URL=https://<service>.onrender.com/api`, `REACT_APP_STRIPE_PUBLIC_KEY=pk_test_…`.
+2. Variables : `REACT_APP_API_URL=https://<service>.onrender.com/api`.
 3. `vercel.json` redirige toutes les routes vers `index.html` (React Router).
 4. Pour la CI : `npx vercel link` dans `frontend/`, puis reporter `orgId` et `projectId` (`.vercel/project.json`) dans les secrets GitHub.
 
@@ -247,10 +246,10 @@ Catalogue affiché → inscription → ajout au panier → modification des quan
 | 1. Initialisation | Monorepo `backend/` + `frontend/`, scripts npm, `.env.example`, `.gitignore` |
 | 2. Modélisation | `Product`, `Cart` (items, quantités, expiration TTL), `Order` (utilisateur, items, total, id Stripe, statut), `User` |
 | 3. API Produits et Panier | Liste des produits, ajout, consultation, modification des quantités, suppression |
-| 4. Intégration Stripe | PaymentIntent, commande `pending`, webhook signé, Stripe CLI |
+| 4. Intégration Stripe | Stripe Checkout, commande `pending`, webhook signé, Stripe CLI |
 | 5. Tests backend | 4 suites Jest + Supertest, Stripe mocké, base isolée en mémoire |
 | 6. Initialisation frontend | React + TypeScript, services Axios, React Router, variables `REACT_APP_*` |
-| 7. Composants principaux | `ProductList`, `Cart`, `Checkout` + `CheckoutForm` (Stripe Elements), `Confirmation`, panier via React Context |
+| 7. Composants principaux | `ProductList`, `Cart`, `Checkout` (page Stripe hébergée), `Confirmation`, panier via React Context |
 | 8. Tests frontend | Testing Library + Jest : rendu conditionnel, interactions, erreurs, appels API |
 | 9. Automatisation et CI/CD | Scripts `install-all`, `build`, `start`, `dev` (concurrently), `test` ; Dockerfiles ; docker-compose ; GitHub Actions |
 | 10. Déploiement | Render (`render.yaml`) + Vercel (`vercel.json`), procédure ci-dessus |

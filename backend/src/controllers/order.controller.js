@@ -1,7 +1,8 @@
+import mongoose from 'mongoose';
 import Order from '../models/Order.js';
 import Product from '../models/Product.js';
 import Cart from '../models/Cart.js';
-import { createPaymentIntent, constructWebhookEvent } from '../services/stripe.service.js';
+import { createCheckoutSession, constructWebhookEvent } from '../services/stripe.service.js';
 
 // Le montant est recalculé côté serveur à partir du panier en base :
 // le client ne peut modifier ni les prix ni le total.
@@ -22,15 +23,20 @@ export const checkout = async (req, res) => {
   // arrondi au centime pour éviter les erreurs de virgule flottante
   const totalAmount = Math.round(items.reduce((s, i) => s + i.quantity * i.priceAtPurchase, 0) * 100) / 100;
 
-  const paymentIntent = await createPaymentIntent(totalAmount, { userId: String(req.user.id) });
-  const order = await Order.create({
-    user: req.user.id,
-    items,
-    totalAmount,
-    stripePaymentIntentId: paymentIntent.id,
-    status: 'pending'
-  });
-  res.status(201).json({ clientSecret: paymentIntent.client_secret, orderId: order._id, totalAmount });
+  // l'identifiant est généré avant l'appel : Stripe en a besoin pour l'URL de retour
+  const orderId = new mongoose.Types.ObjectId();
+  const siteUrl = (process.env.FRONTEND_URL || 'http://localhost:3000').split(',')[0].trim().replace(/\/$/, '');
+  const session = await createCheckoutSession({ orderId: String(orderId), userId: String(req.user.id), items, siteUrl });
+  await Order.create({ _id: orderId, user: req.user.id, items, totalAmount, stripeSessionId: session.id });
+  res.status(201).json({ url: session.url, orderId, totalAmount });
+};
+
+// Adresse saisie sur la page Stripe (son emplacement dépend de la version d'API du webhook)
+const toAddress = (session) => {
+  const shipping = session.shipping_details || session.collected_information?.shipping_details;
+  if (!shipping?.address) return undefined;
+  const { line1, line2, postal_code: postalCode, city, country } = shipping.address;
+  return { name: shipping.name, line1, line2, postalCode, city, country, phone: session.customer_details?.phone };
 };
 
 // Webhook Stripe : seule source de vérité pour passer une commande à "paid"
@@ -42,12 +48,13 @@ export const stripeWebhook = async (req, res) => {
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
-  const paymentIntent = event.data.object;
-  if (event.type === 'payment_intent.succeeded') {
-    // Filtre sur 'pending' : un webhook rejoué ne décrémente pas le stock deux fois
+  const session = event.data.object;
+  if (event.type === 'checkout.session.completed' && session.payment_status === 'paid') {
+    // Une commande "failed" peut encore être payée ; une commande déjà "paid" est ignorée,
+    // donc un webhook rejoué ne décrémente pas le stock deux fois
     const order = await Order.findOneAndUpdate(
-      { stripePaymentIntentId: paymentIntent.id, status: 'pending' },
-      { status: 'paid' }
+      { stripeSessionId: session.id, status: { $in: ['pending', 'failed'] } },
+      { status: 'paid', stripePaymentIntentId: session.payment_intent, shippingAddress: toAddress(session) }
     );
     if (order) {
       // Module 11 (bonus) : décrémentation du stock après paiement
@@ -56,8 +63,9 @@ export const stripeWebhook = async (req, res) => {
       ));
       await Cart.deleteOne({ user: order.user });
     }
-  } else if (event.type === 'payment_intent.payment_failed') {
-    await Order.updateOne({ stripePaymentIntentId: paymentIntent.id, status: 'pending' }, { status: 'failed' });
+  } else if (event.type === 'checkout.session.expired') {
+    // Une carte refusée reste réessayable sur la page Stripe : seul l'abandon met la commande en échec
+    await Order.updateOne({ stripeSessionId: session.id, status: 'pending' }, { status: 'failed' });
   }
   res.json({ received: true });
 };

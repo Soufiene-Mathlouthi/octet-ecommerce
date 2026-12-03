@@ -1,4 +1,4 @@
-// Page de confirmation : attend la validation du paiement par le webhook Stripe
+// Page de remerciement : attend la validation du paiement par le webhook Stripe
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { getOrder } from '../api/products';
@@ -32,31 +32,44 @@ const Confirmation = () => {
   }, [id, refresh]);
 
   if (error) return <p className="state state--error" role="alert">{error}</p>;
+  if (!order) return <p className="state" role="status">Chargement de la commande…</p>;
 
-  const paid = order && order.status !== 'pending' && order.status !== 'failed';
+  const failed = order.status === 'failed';
+  const pending = order.status === 'pending';
+  const address = order.shippingAddress;
   return (
     <section className="sheet confirm" aria-labelledby="confirm-title">
-      <p className="eyebrow">{paid ? 'Paiement confirmé' : order?.status === 'failed' ? 'Paiement refusé' : 'Paiement en cours de validation'}</p>
-      <h1 id="confirm-title" className="display">{order?.status === 'failed' ? 'Le paiement a échoué' : 'Merci pour votre commande'}</h1>
-      {order ? (
+      {!failed && !pending && <span className="confirm__check" aria-hidden="true">✓</span>}
+      <p className="eyebrow">{failed ? 'Paiement non abouti' : pending ? 'Paiement en cours de validation' : 'Paiement confirmé'}</p>
+      <h1 id="confirm-title" className="display">{failed ? 'Le paiement n’a pas abouti' : 'Merci pour votre commande !'}</h1>
+      <p className="confirm__meta">
+        Commande <code className="mono">#{order._id.slice(-8).toUpperCase()}</code>
+        <StatusBadge status={order.status} />
+      </p>
+      {pending && <p className="muted" role="status">Nous attendons la confirmation de Stripe. Vous la retrouverez dans « Mes commandes ».</p>}
+      <h2>Vos articles</h2>
+      <ul className="recap">
+        {order.items.map((it, i) => (
+          <li key={i}><span>{it.quantity} × {it.name || 'Produit'}</span><span className="mono">{eur(it.quantity * it.priceAtPurchase)}</span></li>
+        ))}
+      </ul>
+      <p className="confirm__total"><span>Total TTC</span><span className="mono">{eur(order.totalAmount)}</span></p>
+      {address && (
         <>
-          <p className="confirm__meta">
-            Commande <code className="mono">#{order._id.slice(-8).toUpperCase()}</code>
-            <strong className="mono">{eur(order.totalAmount)}</strong>
-            <StatusBadge status={order.status} />
-          </p>
-          <ul className="recap">
-            {order.items.map((it, i) => (
-              <li key={i}><span>{it.quantity} × {it.name || 'Produit'}</span><span className="mono">{eur(it.quantity * it.priceAtPurchase)}</span></li>
-            ))}
-          </ul>
-          {order.status === 'pending' && (
-            <p className="muted" role="status">Le statut passe à « Payée » dès la confirmation de Stripe (webhook).</p>
-          )}
+          <h2>Livraison</h2>
+          <address>
+            {address.name}<br />
+            {address.line1}{address.line2 ? `, ${address.line2}` : ''}<br />
+            {address.postalCode} {address.city} ({address.country})
+            {address.phone && <><br />{address.phone}</>}
+          </address>
         </>
-      ) : <p className="state" role="status">Chargement de la commande…</p>}
+      )}
+      {!failed && !pending && <p className="muted">Prochaine étape : préparation du colis, livraison sous 48 h.</p>}
       <div className="row">
-        <Link className="btn btn--rust" to="/orders">Suivre mes commandes</Link>
+        {failed
+          ? <Link className="btn btn--rust" to="/cart">Revenir au panier</Link>
+          : <Link className="btn btn--rust" to="/orders">Suivre mes commandes</Link>}
         <Link className="btn btn--line" to="/#catalogue">Continuer mes achats</Link>
       </div>
     </section>

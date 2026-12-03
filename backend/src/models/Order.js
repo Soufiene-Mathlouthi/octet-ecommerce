@@ -14,7 +14,9 @@ const orderSchema = new mongoose.Schema({
     validate: { validator: v => v.length > 0, message: 'Une commande contient au moins un article' }
   },
   totalAmount: { type: Number, required: true, min: 0 },
-  stripePaymentIntentId: { type: String, index: true },
+  stripeSessionId: { type: String, index: true },
+  stripePaymentIntentId: String,
+  shippingAddress: { name: String, line1: String, line2: String, postalCode: String, city: String, country: String, phone: String },
   status: { type: String, enum: ORDER_STATUSES, default: 'pending' }
 }, { timestamps: true });
 

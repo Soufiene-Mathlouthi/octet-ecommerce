@@ -3,7 +3,7 @@ import app from '../src/app';
 import Order from '../src/models/Order';
 import Product from '../src/models/Product';
 import Cart from '../src/models/Cart';
-import { createPaymentIntent, constructWebhookEvent } from '../src/services/stripe.service';
+import { createCheckoutSession, constructWebhookEvent } from '../src/services/stripe.service';
 import { startDb, clearDb, stopDb, makeProduct, authHeader, userId } from './helpers';
 
 // Stripe est entièrement mocké : aucun appel réseau
@@ -23,25 +23,25 @@ const fillCart = async () => {
 const checkout = () => request(app).post('/api/orders/checkout').set('Authorization', authHeader());
 
 describe('POST /api/orders/checkout', () => {
-  it('crée une intention de paiement et une commande en attente à partir du panier', async () => {
+  it('crée une session Stripe Checkout et une commande en attente à partir du panier', async () => {
     await fillCart();
-    createPaymentIntent.mockResolvedValue({ client_secret: 'mock_secret', id: 'pi_123' });
+    createCheckoutSession.mockResolvedValue({ url: 'https://checkout.stripe.test/c', id: 'cs_123' });
 
     const res = await checkout().send({ totalAmount: 1 }); // un total envoyé par le client est ignoré
     expect(res.status).toBe(201);
-    expect(res.body.clientSecret).toBe('mock_secret');
+    expect(res.body.url).toBe('https://checkout.stripe.test/c');
     expect(res.body.totalAmount).toBe(1551);
-    expect(createPaymentIntent).toHaveBeenCalledWith(1551, { userId });
+    expect(createCheckoutSession).toHaveBeenCalledWith(expect.objectContaining({ userId, orderId: res.body.orderId }));
 
     const order = await Order.findById(res.body.orderId);
     expect(order.status).toBe('pending');
-    expect(order.stripePaymentIntentId).toBe('pi_123');
+    expect(order.stripeSessionId).toBe('cs_123');
     expect(order.items).toHaveLength(2);
   });
 
   it('refuse un panier vide', async () => {
     expect((await checkout()).status).toBe(400);
-    expect(createPaymentIntent).not.toHaveBeenCalled();
+    expect(createCheckoutSession).not.toHaveBeenCalled();
   });
 
   it('refuse si le stock a baissé depuis l\'ajout au panier', async () => {
@@ -52,7 +52,7 @@ describe('POST /api/orders/checkout', () => {
 
   it('renvoie 500 si Stripe échoue, sans créer de commande', async () => {
     await fillCart();
-    createPaymentIntent.mockRejectedValue(new Error('Stripe down'));
+    createCheckoutSession.mockRejectedValue(new Error('Stripe down'));
     jest.spyOn(console, 'error').mockImplementation(() => {});
     expect((await checkout()).status).toBe(500);
     expect(await Order.countDocuments()).toBe(0);
@@ -60,8 +60,12 @@ describe('POST /api/orders/checkout', () => {
 });
 
 describe('POST /api/orders/webhook', () => {
-  const sendEvent = (type, id = 'pi_123') => {
-    constructWebhookEvent.mockReturnValue({ type, data: { object: { id } } });
+  const session = {
+    id: 'cs_123', payment_status: 'paid', payment_intent: 'pi_123', customer_details: { phone: '+33600000000' },
+    shipping_details: { name: 'Ada', address: { line1: '1 rue A', postal_code: '75001', city: 'Paris', country: 'FR' } }
+  };
+  const sendEvent = (type) => {
+    constructWebhookEvent.mockReturnValue({ type, data: { object: session } });
     return request(app).post('/api/orders/webhook')
       .set('stripe-signature', 'sig').set('Content-Type', 'application/json').send('{}');
   };
@@ -69,7 +73,7 @@ describe('POST /api/orders/webhook', () => {
   const pendingOrder = async () => {
     const { pc } = await fillCart();
     await Order.create({
-      user: userId, totalAmount: 1500, stripePaymentIntentId: 'pi_123',
+      user: userId, totalAmount: 1500, stripeSessionId: 'cs_123',
       items: [{ product: pc.id, quantity: 2, priceAtPurchase: 1500 }]
     });
     return pc;
@@ -81,9 +85,9 @@ describe('POST /api/orders/webhook', () => {
     expect(res.status).toBe(400);
   });
 
-  it('payment_intent.succeeded : commande payée, stock décrémenté, panier vidé', async () => {
+  it('checkout.session.completed : commande payée, stock décrémenté, panier vidé', async () => {
     const pc = await pendingOrder();
-    const res = await sendEvent('payment_intent.succeeded');
+    const res = await sendEvent('checkout.session.completed');
     expect(res.status).toBe(200);
     expect((await Order.findOne()).status).toBe('paid');
     expect((await Product.findById(pc.id)).stock).toBe(3);
@@ -92,15 +96,29 @@ describe('POST /api/orders/webhook', () => {
 
   it('un webhook rejoué ne décrémente pas le stock deux fois', async () => {
     const pc = await pendingOrder();
-    await sendEvent('payment_intent.succeeded');
-    await sendEvent('payment_intent.succeeded');
+    await sendEvent('checkout.session.completed');
+    await sendEvent('checkout.session.completed');
     expect((await Product.findById(pc.id)).stock).toBe(3);
   });
 
-  it('payment_intent.payment_failed : commande en échec', async () => {
+  it('enregistre l\'adresse de livraison saisie sur Stripe', async () => {
     await pendingOrder();
-    await sendEvent('payment_intent.payment_failed');
+    await sendEvent('checkout.session.completed');
+    expect((await Order.findOne()).shippingAddress).toMatchObject({ name: 'Ada', city: 'Paris', phone: '+33600000000' });
+  });
+
+  it('checkout.session.expired : commande en échec', async () => {
+    await pendingOrder();
+    await sendEvent('checkout.session.expired');
     expect((await Order.findOne()).status).toBe('failed');
+  });
+
+  it('une commande en échec finalement payée passe à "paid"', async () => {
+    const pc = await pendingOrder();
+    await Order.updateOne({}, { status: 'failed' });
+    await sendEvent('checkout.session.completed');
+    expect((await Order.findOne()).status).toBe('paid');
+    expect((await Product.findById(pc.id)).stock).toBe(3);
   });
 });
 

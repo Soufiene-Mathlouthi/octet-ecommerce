@@ -12,16 +12,25 @@ export const getStripe = () => {
 
 export const toCents = (amount) => Math.round(Number(amount) * 100);
 
-export const createPaymentIntent = async (amount, metadata = {}, currency = 'eur') => {
-  const cents = toCents(amount);
-  if (!Number.isFinite(cents) || cents < 50) throw new Error('Montant invalide (minimum 0,50 €)');
-  return getStripe().paymentIntents.create({
-    amount: cents, // Stripe travaille en centimes
-    currency,
-    metadata,
-    automatic_payment_methods: { enabled: true }
+const SHIPPING_COUNTRIES = ['FR', 'BE', 'CH', 'LU', 'TN'];
+
+// Page de paiement hébergée par Stripe : elle collecte aussi l'adresse de livraison et le téléphone
+export const createCheckoutSession = ({ orderId, userId, items, siteUrl }) =>
+  getStripe().checkout.sessions.create({
+    mode: 'payment',
+    payment_method_types: ['card'],
+    locale: 'fr',
+    line_items: items.map(i => ({
+      quantity: i.quantity,
+      price_data: { currency: 'eur', unit_amount: toCents(i.priceAtPurchase), product_data: { name: i.name } }
+    })),
+    shipping_address_collection: { allowed_countries: SHIPPING_COUNTRIES },
+    phone_number_collection: { enabled: true },
+    client_reference_id: orderId,
+    metadata: { orderId, userId },
+    success_url: `${siteUrl}/confirmation/${orderId}`,
+    cancel_url: `${siteUrl}/checkout?cancelled=1`
   });
-};
 
 // Vérifie la signature Stripe sur le corps brut de la requête
 export const constructWebhookEvent = (rawBody, signature) =>

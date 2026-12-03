@@ -5,8 +5,8 @@
 | Jours | Travail réalisé |
 |---|---|
 | 1-2 | Monorepo, scripts npm, modèles Mongoose (Product, Cart, Order, User) et leurs contraintes de validation |
-| 3-5 | API produits et panier, authentification JWT, intégration Stripe (PaymentIntent, webhook, Stripe CLI), tests backend |
-| 6-7 | Frontend React/TypeScript : services Axios, routage, Context, composants, Stripe Elements, tests frontend |
+| 3-5 | API produits et panier, authentification JWT, intégration Stripe (Checkout, webhook, Stripe CLI), tests backend |
+| 6-7 | Frontend React/TypeScript : services Axios, routage, Context, composants, redirection vers Stripe Checkout, tests frontend |
 | 8 | Dockerfiles, docker-compose, pipeline GitHub Actions, déploiement Render et Vercel |
 | 9-10 | Bonus (stock, suivi des commandes), système de design et accessibilité, documentation, préparation de la soutenance |
 

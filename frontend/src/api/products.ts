@@ -29,10 +29,11 @@ export interface Order {
   totalAmount: number;
   status: 'pending' | 'paid' | 'failed' | 'shipped' | 'delivered';
   createdAt: string;
+  shippingAddress?: { name?: string; line1?: string; line2?: string; postalCode?: string; city?: string; country?: string; phone?: string };
 }
 
 export interface CheckoutResponse {
-  clientSecret: string;
+  url: string;
   orderId: string;
   totalAmount: number;
 }
